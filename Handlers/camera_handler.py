@@ -183,6 +183,7 @@ async def handle_camera_action(action: str, data: dict, websocket, ws_lock, stat
         saved = await asyncio.to_thread(
             camera_core.save_snapshot, save_dir, prefix=prefix, coord_x=cx, coord_y=cy,
             requested_filename=local_name)
+        t_saved_ns = time.time_ns()
         if saved:
             local_path = os.path.join(save_dir, saved)
             print(f"[BRIDGE CAMERA] Tersimpan: {local_path}")
@@ -213,12 +214,18 @@ async def handle_camera_action(action: str, data: dict, websocket, ws_lock, stat
                 test_logger.log("tiles", session=session, tile_id=report_name, grid_x=gx, grid_y=gy,
                                 t_cmd_rx_ns=data.get("_t_rx_ns", ""), t_capture_ns=t_capture_ns,
                                 bytes=os.path.getsize(local_path))
+            t_encoded_ns = time.time_ns()
             async with ws_lock:
                 await websocket.send(json.dumps({
                     "event": "IMAGE_CAPTURED",
                     "filename": report_name,
                     "image_data": f"data:image/jpeg;base64,{encoded_image}"
                 }))
+            # Uji delay tampil foto (qa/display_latency): tahap di Jetson per capture.
+            test_logger.log("captures", filename=report_name, grid=int(is_grid),
+                            t_cmd_rx_ns=data.get("_t_rx_ns", ""), t_capture_ns=t_capture_ns,
+                            t_saved_ns=t_saved_ns, t_encoded_ns=t_encoded_ns, t_sent_ns=time.time_ns(),
+                            full_bytes=os.path.getsize(local_path), preview_bytes=len(frame_bytes))
         except Exception as e:
             print(f"[BRIDGE ERROR] Gagal mengirim base64 image ke websocket: {e}")
 
