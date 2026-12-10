@@ -76,3 +76,7 @@ test_results/
 
 # Referensi flat-field (khusus mesin ini, lihat Utils/flatfield.py)
 local_calibration/
+
+# Mode resolusi capture yang dipilih Admin (disimpan per Jetson).
+Devices/capture_mode.json
+Devices/capture_mode.json.tmp

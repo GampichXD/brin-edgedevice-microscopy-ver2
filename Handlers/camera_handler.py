@@ -74,21 +74,10 @@ def _apply_flatfield(path):
     cv2.imwrite(path, flatfield.correct(img, *reference), [cv2.IMWRITE_JPEG_QUALITY, 95])
 
 
-def _encode_preview(src_path):
-    """JPEG preview lebar maks 900 px; kalau gagal, kirim berkas aslinya."""
-    try:
-        img = cv2.imread(src_path)
-        if img is not None:
-            h, w = img.shape[:2]
-            if w > 900:
-                img = cv2.resize(img, (900, max(1, int(h * 900 / w))))
-            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 70])
-            if ok:
-                return buf.tobytes()
-    except Exception:
-        pass
-    with open(src_path, "rb") as f:
+def _read_bytes(path):
+    with open(path, "rb") as f:
         return f.read()
+
 
 async def handle_camera_action(action: str, data: dict, websocket, ws_lock, state: dict):
     """Router untuk instruksi dan konfigurasi Kamera"""
@@ -104,6 +93,12 @@ async def handle_camera_action(action: str, data: dict, websocket, ws_lock, stat
             data.get("iso"),
             bool(data.get("reset")),
         )
+
+    elif action == "SET_CAPTURE_MODE":
+        mode = str(data.get("mode", ""))
+        print(f"[BRIDGE CAMERA] Mode resolusi capture diminta: {mode}")
+        # Restart pipeline beberapa detik: jalankan di thread pool.
+        await asyncio.to_thread(camera_core.set_capture_mode, mode)
 
     elif action == "START_STREAM":
         print("[BRIDGE] Perintah VPS: Aktifkan Live Stream.")
@@ -203,12 +198,10 @@ async def handle_camera_action(action: str, data: dict, websocket, ws_lock, stat
         if flatfield.enabled():
             await asyncio.to_thread(_apply_flatfield, local_path)
 
-        # UPLOAD KE VPS SUPAYA BISA DILIHAT DI BROWSER.
-        # Kirim versi PREVIEW yang dikecilkan (bukan full-res) supaya paket
-        # WebSocket kecil -> tidak menyumbat stream/telemetri saat grid besar
-        # (mis. 5x5+). Full-res tetap ada di folder sesi untuk stitching.
+        # UPLOAD KE VPS SUPAYA BISA DILIHAT DI BROWSER DAN DISIMPAN KE DATASET.
         try:
-            frame_bytes = await asyncio.to_thread(_encode_preview, local_path)
+            # Berkas dikirim apa adanya: resolusi di VPS sama dengan di Jetson (mode capture).
+            frame_bytes = await asyncio.to_thread(_read_bytes, local_path)
             encoded_image = base64.b64encode(frame_bytes).decode('utf-8')
             if is_grid:
                 test_logger.log("tiles", session=session, tile_id=report_name, grid_x=gx, grid_y=gy,

@@ -24,7 +24,15 @@ def test_frame_kamera_resolusi_lain_diskalakan_dari_lebar():
 
 def test_gambar_bukan_frame_kamera_tidak_terkalibrasi():
     assert image_scale.tile_scale_for_dims(2048, 2048) is None
-    assert image_scale.tile_scale_for_dims(4056, 3040) is None
+    assert image_scale.tile_scale_for_dims(3000, 2000) is None   # 3:2
+
+
+def test_mode_sensor_penuh_4_banding_3_sama_dengan_piksel_4k():
+    # Terukur t08: mode 4032x3040 berskala 2,000x terhadap 1920x1080, sama dengan 3840x2160.
+    s4k = image_scale.tile_scale_for_dims(3840, 2160)[0]
+    assert s4k == pytest.approx(7.0 * 900 / 3840)
+    assert image_scale.tile_scale_for_dims(4032, 3040) == pytest.approx((s4k, s4k))
+    assert image_scale.tile_scale_for_dims(2016, 1520) == pytest.approx((2 * s4k, 2 * s4k))  # diperkecil 0,5
 
 
 def test_tag_jpeg_bolak_balik_dan_gambar_tetap_terbaca(tmp_path):

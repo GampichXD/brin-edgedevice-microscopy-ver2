@@ -20,7 +20,10 @@ Urutan penentuan skala (resolve_scale):
   1. override eksplisit (param umPerPxX/umPerPxY dari pemanggil)
   2. skala yang tertanam di JPEG (panorama stitching, atau hasil olahan)
   3. frame kamera mentah: rasio aspek sama dengan TILE_REF_PX (900x506, toleransi
-     2%) pada resolusi berapa pun -> FOV / dimensi
+     2%) pada resolusi berapa pun -> FOV / dimensi. Frame 4:3 dari mode sensor penuh
+     4032x3040 juga dikenali: diukur (Testing/t08_capture_mode.py, SIFT antar-mode,
+     10 Desember 2026) ukuran pikselnya sama dengan mode 3840x2160 (skala 2,000x
+     terhadap 1920x1080), jadi µm/px = 7.0 * 900 / 3840 * 4032 / lebar.
   4. tidak diketahui -> luas hanya dalam px²
 
 Konfigurasi (env, opsional):
@@ -53,6 +56,9 @@ TILE_REF_W, TILE_REF_H = _ref_px()
 TILE_FOV_MM_X = TILE_UM_PER_PX * TILE_REF_W / 1000.0     # 6.3 mm   (turunan, untuk info)
 TILE_FOV_MM_Y = TILE_UM_PER_PX * TILE_REF_H / 1000.0     # 3.542 mm
 ASPECT_TOL = 0.02
+# Mode sensor penuh 4:3: piksel sama dengan mode 16:9 3840 px (lihat docstring).
+FULL43_W, FULL43_H = 4032, 3040
+FULL43_UM_PER_PX = TILE_UM_PER_PX * TILE_REF_W / 3840.0
 
 
 def tile_scale_for_dims(w, h):
@@ -61,10 +67,13 @@ def tile_scale_for_dims(w, h):
     if not w or not h:
         return None
     ref = TILE_REF_W / TILE_REF_H
-    if abs((w / h) / ref - 1.0) > ASPECT_TOL:
-        return None
-    s = TILE_UM_PER_PX * TILE_REF_W / w                  # piksel persegi
-    return s, s
+    if abs((w / h) / ref - 1.0) <= ASPECT_TOL:
+        s = TILE_UM_PER_PX * TILE_REF_W / w              # piksel persegi
+        return s, s
+    if abs((w / h) / (FULL43_W / FULL43_H) - 1.0) <= ASPECT_TOL:
+        s = FULL43_UM_PER_PX * FULL43_W / w              # mode 4032x3040 (dan versi diperkecilnya)
+        return s, s
+    return None
 
 
 # ── Segmen COM di JPEG ─────────────────────────────────────────────────────

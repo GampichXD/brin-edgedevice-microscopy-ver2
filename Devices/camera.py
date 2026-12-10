@@ -12,6 +12,46 @@ from datetime import datetime
 FRAME_STALE_NS = 5_000_000_000  # frame lebih tua dari ini berarti pipeline kamera sudah mati
 SAFE_CAPTURE_NAME = re.compile(r"[A-Za-z0-9._-]+\.(jpg|jpeg|png)")
 
+# Resolusi hasil capture yang bisa dipilih Admin. Nilai: (mode sensor w, h, fps,
+# ukuran stream w, h, ukuran foto penuh atau None). Video live selalu diperkecil oleh
+# nvvidconv (hardware) supaya FPS tetap; foto resolusi penuh lewat cabang kedua pipeline yang
+# dikompres FULL_RATE kali per detik (jpegenc di CPU: ~140 ms per foto 4032x3040).
+# "1280x720" = perilaku lama: foto = frame stream, tanpa cabang kedua.
+CAPTURE_MODES = {
+    "1280x720": (1920, 1080, 30, 1280, 720, None),
+    "1920x1080": (1920, 1080, 30, 1280, 720, (1920, 1080)),
+    "3840x2160": (3840, 2160, 30, 1280, 720, (3840, 2160)),
+    "4032x3040": (4032, 3040, 21, 1280, 960, (4032, 3040)),
+}
+DEFAULT_CAPTURE_MODE = "1280x720"
+FULL_RATE = 2              # foto resolusi penuh per detik
+FULL_JPEG_QUALITY = 90
+# Foto penuh harus dibaca sedikitnya selama ini setelah perintah capture datang, supaya
+# frame-nya diambil SETELAH perintah (bukan saat meja masih bergetar): waktu antre +
+# konversi + kompresi pipeline sekitar 150-250 ms.
+FULL_FRESH_AFTER_S = 0.3
+FULL_WAIT_TIMEOUT_S = 3.0
+MODE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capture_mode.json")
+
+
+def load_capture_mode():
+    """Mode tersimpan di Jetson (bertahan setelah reboot); bawaan bila tidak ada/rusak."""
+    try:
+        import json
+        with open(MODE_FILE) as f:
+            mode = json.load(f).get("mode")
+        return mode if mode in CAPTURE_MODES else DEFAULT_CAPTURE_MODE
+    except Exception:
+        return DEFAULT_CAPTURE_MODE
+
+
+def save_capture_mode(mode):
+    import json
+    tmp = MODE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"mode": mode}, f)
+    os.replace(tmp, MODE_FILE)
+
 class IMX477CameraCore:
     def __init__(self, sensor_id=0, width=1280, height=720, fps=30):
         self.sensor_id = sensor_id
@@ -23,6 +63,14 @@ class IMX477CameraCore:
         self.iso = None
         self.applying = False  # True selama pipeline di-restart untuk pengaturan baru
         self.proc = None
+        self.capture_mode = load_capture_mode()
+        # Cabang foto resolusi penuh (mode selain 1280x720).
+        self.full_jpeg = None
+        self.full_time_ns = None
+        self.full_lock = threading.Lock()
+        self.full_cond = threading.Condition(self.full_lock)
+        self._full_r = None
+        self.full_thread = None
 
         # Threading untuk live streaming anti-blocking
         self.jpeg_frame = None   # Menyimpan JPEG bytes mentah (sudah terkompresi)
@@ -71,6 +119,9 @@ class IMX477CameraCore:
                         self.started = True
                         self.thread = threading.Thread(target=self._update_loop_gst, daemon=True)
                         self.thread.start()
+                        if self._full_r is not None:
+                            self.full_thread = threading.Thread(target=self._update_loop_full, daemon=True)
+                            self.full_thread.start()
                         print("[CORE CAMERA SUCCESS] IMX477 terhubung, frame JPEG mengalir ke buffer.")
                         return True
 
@@ -88,7 +139,7 @@ class IMX477CameraCore:
             import traceback; traceback.print_exc()
             return False
 
-    def _gst_command(self):
+    def _gst_command(self, full_fd=None):
         # Injeksi exposure & gain dari pengaturan kamera (shutter µs, ISO).
         src = ["nvarguscamerasrc", f"sensor-id={self.sensor_id}"]
         if self.shutter_speed:
@@ -99,17 +150,33 @@ class IMX477CameraCore:
             g = max(1.0, min(22.0, float(self.iso) / 100.0))   # ISO ~-> analog gain
             src.append(f"gainrange={g:.2f} {g:.2f}")
             src.append("aelock=true")
-        return [
-            "gst-launch-1.0", "-q", *src, "!",
-            "video/x-raw(memory:NVMM),width=1920,height=1080,framerate=30/1,format=NV12", "!",
+        sw, sh, sfps, vw, vh, full = CAPTURE_MODES.get(self.capture_mode, CAPTURE_MODES[DEFAULT_CAPTURE_MODE])
+        self.width, self.height = vw, vh
+        caps = f"video/x-raw(memory:NVMM),width={sw},height={sh},framerate={sfps}/1,format=NV12"
+        stream = [
             "queue", "max-size-buffers=2", "leaky=2", "!",
             "nvvidconv", "!",
-            f"video/x-raw,width={self.width},height={self.height},format=(string)I420", "!",
+            f"video/x-raw,width={vw},height={vh},format=(string)I420", "!",
             "queue", "max-size-buffers=2", "leaky=2", "!",
             "jpegenc", "quality=80", "!",
             "queue", "max-size-buffers=2", "leaky=2", "!",
             "multipartmux", "boundary=FRAME", "!",
             "fdsink", "fd=1", "sync=false",
+        ]
+        if full is None or full_fd is None:
+            return ["gst-launch-1.0", "-q", *src, "!", caps, "!", *stream]
+        fw, fh = full
+        return [
+            "gst-launch-1.0", "-q", *src, "!", caps, "!", "tee", "name=t",
+            "t.", "!", *stream,
+            "t.", "!", "queue", "max-size-buffers=1", "leaky=2", "!",
+            "videorate", "drop-only=true", f"max-rate={FULL_RATE}", "!",
+            "nvvidconv", "!",
+            f"video/x-raw,width={fw},height={fh},format=(string)I420", "!",
+            "queue", "max-size-buffers=1", "leaky=2", "!",
+            "jpegenc", f"quality={FULL_JPEG_QUALITY}", "!",
+            "multipartmux", "boundary=FULL", "!",
+            "fdsink", f"fd={full_fd}", "sync=false",
         ]
 
     def _spawn_gst_pipeline(self):
@@ -120,9 +187,24 @@ class IMX477CameraCore:
                        stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
         time.sleep(3.0)  # beri argus daemon waktu melepas & re-enumerate sensor
 
-        print(f"[CORE CAMERA] Membuka IMX477 via GStreamer JPEG-pipe (Sensor ID: {self.sensor_id})...")
-        self.proc = subprocess.Popen(self._gst_command(), stdout=subprocess.PIPE,
-                                     stderr=None, bufsize=0)
+        full = CAPTURE_MODES.get(self.capture_mode, CAPTURE_MODES[DEFAULT_CAPTURE_MODE])[5]
+        print(f"[CORE CAMERA] Membuka IMX477 via GStreamer JPEG-pipe (Sensor ID: {self.sensor_id}, "
+              f"mode capture {self.capture_mode})...")
+        if full is None:
+            self.proc = subprocess.Popen(self._gst_command(), stdout=subprocess.PIPE,
+                                         stderr=None, bufsize=0)
+        else:
+            # Pipa kedua untuk foto resolusi penuh; ujung tulisnya diwariskan ke gst-launch.
+            r, w = os.pipe()
+            try:
+                self.proc = subprocess.Popen(self._gst_command(full_fd=w), stdout=subprocess.PIPE,
+                                             stderr=None, bufsize=0, pass_fds=(w,))
+            finally:
+                os.close(w)
+            self._full_r = os.fdopen(r, "rb", buffering=0)
+            with self.full_lock:
+                self.full_jpeg = None
+                self.full_time_ns = None
         return self._read_one_multipart_frame(timeout=8.0)
 
     def _kill_gst_proc(self, hard=False):
@@ -266,6 +348,88 @@ class IMX477CameraCore:
                 time.sleep(0.02)
             time.sleep(1.0 / self.fps)
 
+    def _update_loop_full(self):
+        """Thread pembaca foto resolusi penuh dari pipa kedua (format multipart JPEG)."""
+        f = self._full_r
+        buf = b""
+        while self.started and f is not None:
+            try:
+                chunk = f.read(262144)
+            except Exception:
+                break
+            if not chunk:
+                break  # pipeline ditutup
+            buf += chunk
+            while True:
+                a = buf.find(b"\xff\xd8")
+                if a < 0:
+                    buf = buf[-4:]
+                    break
+                b = buf.find(b"\xff\xd9", a + 2)
+                if b < 0:
+                    buf = buf[a:]
+                    break
+                jpeg = buf[a:b + 2]
+                buf = buf[b + 2:]
+                with self.full_cond:
+                    self.full_jpeg = jpeg
+                    self.full_time_ns = time.time_ns()
+                    self.full_cond.notify_all()
+
+    def full_resolution(self):
+        """(lebar, tinggi) foto hasil capture untuk mode aktif."""
+        full = CAPTURE_MODES.get(self.capture_mode, CAPTURE_MODES[DEFAULT_CAPTURE_MODE])[5]
+        return full or (self.width, self.height)
+
+    def capture_still_jpeg(self, timeout=FULL_WAIT_TIMEOUT_S):
+        """JPEG untuk disimpan sebagai foto. Mode 1280x720: frame stream terbaru (seperti
+        dulu). Mode lain: foto resolusi penuh yang diambil SETELAH perintah ini dipanggil;
+        None kalau tidak tiba dalam batas waktu (tidak pernah diganti resolusi lain)."""
+        if CAPTURE_MODES.get(self.capture_mode, CAPTURE_MODES[DEFAULT_CAPTURE_MODE])[5] is None:
+            return self.capture_jpeg_bytes()
+        after = time.time_ns() + int(FULL_FRESH_AFTER_S * 1e9)
+        deadline = time.monotonic() + timeout
+        with self.full_cond:
+            while self.full_time_ns is None or self.full_time_ns < after:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    print(f"[CORE CAMERA ERROR] Foto resolusi penuh ({self.capture_mode}) tidak tiba "
+                          f"dalam {timeout:.1f} s.")
+                    return None
+                self.full_cond.wait(left)
+            return self.full_jpeg
+
+    def set_capture_mode(self, mode):
+        """Ganti resolusi capture (restart pipeline ~2-3 s). Mode disimpan di Jetson. Kalau
+        pipeline gagal dengan mode baru, kembali ke mode sebelumnya. True kalau berlaku."""
+        if mode not in CAPTURE_MODES:
+            print(f"[CORE CAMERA ERROR] Mode capture tidak dikenal: {mode}")
+            return False
+        prev = self.capture_mode
+        if mode == prev and self.started:
+            return True
+        self.capture_mode = mode
+        if self.cap is not None:  # Windows/OpenCV: tidak ada mode sensor, cukup dicatat
+            save_capture_mode(mode)
+            return True
+        self.applying = True
+        try:
+            print(f"[CORE CAMERA] Mengganti mode capture {prev} -> {mode} (restart pipeline)...")
+            if self.started or self.proc is not None:
+                self.close()
+                time.sleep(0.6)
+            if self.open():
+                save_capture_mode(mode)
+                return True
+            print(f"[CORE CAMERA ERROR] Pipeline gagal pada mode {mode}; kembali ke {prev}.")
+            self.capture_mode = prev
+            self.close()
+            time.sleep(0.6)
+            self.open()
+            return False
+        finally:
+            self.applying = False
+
     def capture_frame(self):
         """Mengambil satu frame teranyar sebagai numpy array BGR.
         Decode dari JPEG bytes yang tersimpan di buffer.
@@ -361,11 +525,14 @@ class IMX477CameraCore:
         return self.capture_jpeg_bytes()
 
     def save_snapshot(self, output_dir, prefix="IMG", coord_x=0.0, coord_y=0.0, requested_filename=None):
-        """Menyimpan gambar fisik resolusi tinggi untuk kebutuhan pengumpulan dataset."""
-        jpeg_bytes = self.capture_jpeg_bytes()
+        """Menyimpan foto pada resolusi capture yang dipilih (lihat CAPTURE_MODES)."""
+        # Frame basi dari pipeline yang sudah mati tidak boleh tersimpan sebagai citra baru.
+        if self.last_frame_time_ns is not None and time.time_ns() - self.last_frame_time_ns >= FRAME_STALE_NS:
+            print("[CORE CAMERA ERROR] Frame terakhir sudah basi, citra tidak diambil.")
+            return None
+        jpeg_bytes = self.capture_still_jpeg()
         if jpeg_bytes is None:
             return None
-        # Frame basi dari pipeline yang sudah mati tidak boleh tersimpan sebagai citra baru.
         if self.last_frame_time_ns is not None and time.time_ns() - self.last_frame_time_ns >= FRAME_STALE_NS:
             print("[CORE CAMERA ERROR] Frame terakhir sudah basi, citra tidak diambil.")
             return None
@@ -407,6 +574,16 @@ class IMX477CameraCore:
         if self.proc:
             print("[CORE CAMERA] Menutup pipeline GStreamer dengan bersih...")
             self._kill_gst_proc(hard=True)
+
+        if self._full_r is not None:
+            try:
+                self._full_r.close()
+            except Exception:
+                pass
+            self._full_r = None
+        if self.full_thread:
+            self.full_thread.join(timeout=3.0)
+            self.full_thread = None
 
         if self.cap:
             self.cap.release()
